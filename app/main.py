@@ -1,58 +1,55 @@
-import json
-import os
+from typing import Literal
 
-import requests
-from fastapi import FastAPI, HTTPException
+from fastapi import HTTPException, Response
+from pydantic import BaseModel, Field
 
-DOCKER = os.environ.get("DOCKER_API_URL", "http://127.0.0.1:2375")
-TIMEOUT = 5
-LABEL = "adminapi.managed=true"
-
-app = FastAPI(title="API d'administration de conteneurs")
+from app import docker_client as docker
 
 
-def formater(c):
-    """Met un conteneur Docker au format du contrat."""
-    return {
-        "id": c["Id"],
-        "name": c["Names"][0].lstrip("/"),
-        "image": c["Image"],
-        "state": c["State"],
-    }
+class ConteneurACreer(BaseModel):
+    name: str = Field(pattern=r"^[a-z][a-z0-9-]{1,30}$", examples=["web1"])
+    image: Literal["nginx:alpine", "redis:alpine", "httpd:alpine"]
 
 
-@app.get("/health")
-def sante():
-    return {"status": "ok"}
+@app.post("/containers", status_code=201, tags=["conteneurs"],
+          summary="Crée et démarre un conteneur",
+          responses={409: {"description": "Conflit avec l'état actuel"}})
+def creer(corps: ConteneurACreer):
+    try:
+        return docker.creer(corps.name, corps.image)
+    except docker.Conflit:
+        raise HTTPException(409, "Ce nom est déjà pris")
 
 
-@app.get("/containers")
-def lister_containers():
-    reponse = requests.get(
-        f"{DOCKER}/containers/json",
-        params={"all": "true", "filters": json.dumps({"label": [LABEL]})},
-        timeout=TIMEOUT,
-    )
-    reponse.raise_for_status()
-    return [formater(c) for c in reponse.json()]
+@app.post("/containers/{identifiant}/stop", tags=["conteneurs"],
+          responses={404: {"description": "Conteneur inconnu ou non géré par l'API"},
+                     409: {"description": "Conflit avec l'état actuel"}})
+def arreter(identifiant: str):
+    try:
+        return docker.arreter(identifiant)
+    except docker.Inconnu:
+        raise HTTPException(404, "Conteneur introuvable")
+    except docker.Conflit:
+        raise HTTPException(409, "Déjà arrêté")
 
 
-@app.get("/containers/{identifiant}")
-def lire_container(identifiant: str):
-    reponse = requests.get(f"{DOCKER}/containers/{identifiant}/json", timeout=TIMEOUT)
-    if reponse.status_code == 404:
-        raise HTTPException(status_code=404, detail="Conteneur inconnu")
-    reponse.raise_for_status()
-    detail = reponse.json()
+@app.post("/containers/{identifiant}/start", tags=["conteneurs"],
+          responses={404: {"description": "Conteneur inconnu ou non géré par l'API"},
+                     409: {"description": "Conflit avec l'état actuel"}})
+def demarrer(identifiant: str):
+    try:
+        return docker.demarrer(identifiant)
+    except docker.Inconnu:
+        raise HTTPException(404, "Conteneur introuvable")
+    except docker.Conflit:
+        raise HTTPException(409, "Déjà démarré")
 
-    # "Labels" peut valoir None : on se ramène à un dictionnaire vide
-    etiquettes = detail["Config"].get("Labels") or {}
-    if etiquettes.get("adminapi.managed") != "true":
-        raise HTTPException(status_code=404, detail="Conteneur inconnu")
 
-    return {
-        "id": detail["Id"],
-        "name": detail["Name"].lstrip("/"),
-        "image": detail["Config"]["Image"],
-        "state": detail["State"]["Status"],
-    }
+@app.delete("/containers/{identifiant}", status_code=204, tags=["conteneurs"],
+            responses={404: {"description": "Conteneur inconnu ou non géré par l'API"}})
+def supprimer(identifiant: str):
+    try:
+        docker.supprimer(identifiant)
+    except docker.Inconnu:
+        raise HTTPException(404, "Conteneur introuvable")
+    return Response(status_code=204)
