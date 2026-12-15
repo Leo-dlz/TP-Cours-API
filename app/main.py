@@ -1,9 +1,32 @@
+import logging
 from typing import Literal
 
-from fastapi import HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from app import docker_client as docker
+from app import netbox_client as netbox
+from app.securite import exiger_admin, exiger_lecture
+
+app = FastAPI(
+    title="API d'administration de conteneurs",
+    description="Pilote les conteneurs Docker étiquetés adminapi.managed=true.",
+    version="1.0.0",
+)
+log = logging.getLogger("adminapi")
+
+NON_AUTHENTIFIE = {401: {"description": "Token absent ou inconnu"}}
+INTERDIT = {403: {"description": "Action réservée au rôle admin"}}
+INTROUVABLE = {404: {"description": "Conteneur inconnu ou non géré par l'API"}}
+CONFLIT = {409: {"description": "Conflit avec l'état actuel"}}
+MAUVAISE_PASSERELLE = {502: {"description": "NetBox indisponible"}}
+
+
+class Conteneur(BaseModel):
+    id: str
+    name: str
+    image: str
+    state: str
 
 
 class ConteneurACreer(BaseModel):
@@ -11,45 +34,102 @@ class ConteneurACreer(BaseModel):
     image: Literal["nginx:alpine", "redis:alpine", "httpd:alpine"]
 
 
-@app.post("/containers", status_code=201, tags=["conteneurs"],
+def synchroniser(nom, statut):
+    """Docker est déjà à jour : on reporte l'état dans NetBox, sinon on signale (502)."""
+    try:
+        netbox.definir_statut(nom, statut)
+    except netbox.NetBoxIndisponible as erreur:
+        log.error("NetBox non mis à jour pour %s (%s) : %s", nom, statut, erreur)
+        raise HTTPException(502, "Action faite dans Docker, mais NetBox est indisponible")
+
+
+@app.get("/health", tags=["supervision"], summary="Vérifie que l'API répond")
+def sante():
+    return {"status": "ok"}
+
+
+@app.get("/containers", tags=["conteneurs"], summary="Liste les conteneurs gérés",
+         response_model=list[Conteneur],
+         dependencies=[Depends(exiger_lecture)],
+         responses={**NON_AUTHENTIFIE})
+def lister():
+    return docker.lister()
+
+
+@app.get("/containers/{identifiant}", tags=["conteneurs"],
+         summary="Détail d'un conteneur géré", response_model=Conteneur,
+         dependencies=[Depends(exiger_lecture)],
+         responses={**NON_AUTHENTIFIE, **INTROUVABLE})
+def lire(identifiant: str):
+    try:
+        return docker.lire(identifiant)
+    except docker.Inconnu:
+        raise HTTPException(404, "Conteneur introuvable")
+
+
+@app.post("/containers", status_code=201, tags=["conteneurs"], response_model=Conteneur,
           summary="Crée et démarre un conteneur",
-          responses={409: {"description": "Conflit avec l'état actuel"}})
+          dependencies=[Depends(exiger_admin)],
+          responses={**NON_AUTHENTIFIE, **INTERDIT, **CONFLIT, **MAUVAISE_PASSERELLE})
 def creer(corps: ConteneurACreer):
     try:
-        return docker.creer(corps.name, corps.image)
+        conteneur = docker.creer(corps.name, corps.image)
     except docker.Conflit:
         raise HTTPException(409, "Ce nom est déjà pris")
+    try:
+        netbox.definir_statut(conteneur["name"], "active")
+    except netbox.NetBoxIndisponible as erreur:
+        log.error("NetBox a échoué à la création de %s : %s", conteneur["name"], erreur)
+        docker.supprimer(conteneur["id"])          # compensation : on défait la création
+        raise HTTPException(502, "Inventaire NetBox indisponible, création annulée")
+    return conteneur
 
 
-@app.post("/containers/{identifiant}/stop", tags=["conteneurs"],
-          responses={404: {"description": "Conteneur inconnu ou non géré par l'API"},
-                     409: {"description": "Conflit avec l'état actuel"}})
+@app.post("/containers/{identifiant}/stop", tags=["conteneurs"], response_model=Conteneur,
+          summary="Arrête un conteneur",
+          dependencies=[Depends(exiger_admin)],
+          responses={**NON_AUTHENTIFIE, **INTERDIT, **INTROUVABLE, **CONFLIT,
+                     **MAUVAISE_PASSERELLE})
 def arreter(identifiant: str):
     try:
-        return docker.arreter(identifiant)
+        conteneur = docker.arreter(identifiant)
     except docker.Inconnu:
         raise HTTPException(404, "Conteneur introuvable")
     except docker.Conflit:
         raise HTTPException(409, "Déjà arrêté")
+    synchroniser(conteneur["name"], "offline")
+    return conteneur
 
 
-@app.post("/containers/{identifiant}/start", tags=["conteneurs"],
-          responses={404: {"description": "Conteneur inconnu ou non géré par l'API"},
-                     409: {"description": "Conflit avec l'état actuel"}})
+@app.post("/containers/{identifiant}/start", tags=["conteneurs"], response_model=Conteneur,
+          summary="Démarre un conteneur arrêté",
+          dependencies=[Depends(exiger_admin)],
+          responses={**NON_AUTHENTIFIE, **INTERDIT, **INTROUVABLE, **CONFLIT,
+                     **MAUVAISE_PASSERELLE})
 def demarrer(identifiant: str):
     try:
-        return docker.demarrer(identifiant)
+        conteneur = docker.demarrer(identifiant)
     except docker.Inconnu:
         raise HTTPException(404, "Conteneur introuvable")
     except docker.Conflit:
         raise HTTPException(409, "Déjà démarré")
+    synchroniser(conteneur["name"], "active")
+    return conteneur
 
 
 @app.delete("/containers/{identifiant}", status_code=204, tags=["conteneurs"],
-            responses={404: {"description": "Conteneur inconnu ou non géré par l'API"}})
+            summary="Supprime un conteneur",
+            dependencies=[Depends(exiger_admin)],
+            responses={**NON_AUTHENTIFIE, **INTERDIT, **INTROUVABLE, **MAUVAISE_PASSERELLE})
 def supprimer(identifiant: str):
     try:
+        conteneur = docker.lire(identifiant)       # on garde le nom avant de supprimer
         docker.supprimer(identifiant)
     except docker.Inconnu:
         raise HTTPException(404, "Conteneur introuvable")
+    try:
+        netbox.supprimer_vm(conteneur["name"])
+    except netbox.NetBoxIndisponible as erreur:
+        log.error("VM %s non supprimée dans NetBox : %s", conteneur["name"], erreur)
+        raise HTTPException(502, "Conteneur supprimé, mais NetBox est indisponible")
     return Response(status_code=204)
