@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 from app import docker_client as docker
 from app import netbox_client as netbox
-from app.securite import exiger_admin, exiger_lecture
+from app.securite import exiger_admin, exiger_lecture, exiger_secret_webhook
 
 app = FastAPI(
     title="API d'administration de conteneurs",
