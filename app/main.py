@@ -7,6 +7,9 @@ from pydantic import BaseModel, Field
 from app import docker_client as docker
 from app import netbox_client as netbox
 from app.securite import exiger_admin, exiger_lecture, exiger_secret_webhook
+from fastapi.responses import PlainTextResponse
+
+remediations = 0
 
 app = FastAPI(
     title="API d'administration de conteneurs",
@@ -80,7 +83,7 @@ def creer(corps: ConteneurACreer):
         netbox.definir_statut(conteneur["name"], "active")
     except netbox.NetBoxIndisponible as erreur:
         log.error("NetBox a échoué à la création de %s : %s", conteneur["name"], erreur)
-        docker.supprimer(conteneur["id"])          # compensation : on défait la création
+        docker.supprimer(conteneur["id"])
         raise HTTPException(502, "Inventaire NetBox indisponible, création annulée")
     return conteneur
 
@@ -123,7 +126,7 @@ def demarrer(identifiant: str):
             responses={**NON_AUTHENTIFIE, **INTERDIT, **INTROUVABLE, **MAUVAISE_PASSERELLE})
 def supprimer(identifiant: str):
     try:
-        conteneur = docker.lire(identifiant)       # on garde le nom avant de supprimer
+        conteneur = docker.lire(identifiant)
         docker.supprimer(identifiant)
     except docker.Inconnu:
         raise HTTPException(404, "Conteneur introuvable")
@@ -146,16 +149,37 @@ class Alerte(BaseModel):
           responses={401: {"description": "Secret de webhook absent ou faux"},
                      **INTROUVABLE, **MAUVAISE_PASSERELLE})
 def recevoir_alerte(alerte: Alerte):
+    global remediations
     try:
-        conteneur = docker.lire(alerte.container)      # 404 si inconnu ou non géré
+        conteneur = docker.lire(alerte.container)
     except docker.Inconnu:
         raise HTTPException(404, "Conteneur introuvable")
-    if conteneur["state"] == "running":                # idempotence : rien à faire
+    if conteneur["state"] == "running":
         return {"status": "déjà en marche", "container": conteneur["name"]}
     try:
         conteneur = docker.demarrer(conteneur["id"])
     except docker.Conflit:
-        pass                                           # démarré entre-temps, on continue
+        pass
+    else:
+        remediations += 1
     synchroniser(conteneur["name"], "active")
     log.info("Remédiation : %s redémarré", conteneur["name"])
     return {"status": "redémarré", "container": conteneur["name"]}
+
+@app.get("/metrics", tags=["supervision"], summary="Métriques au format Prometheus",
+         response_class=PlainTextResponse,
+         responses={**MAUVAISE_PASSERELLE})
+
+def metriques():
+    etats = {"running": 0, "exited": 0}
+    for conteneur in docker.lister():
+        etats[conteneur["state"]] = etats.get(conteneur["state"], 0) + 1
+    lignes = [
+        "# HELP adminapi_containers Nombre de conteneurs gérés, par état.",
+        "# TYPE adminapi_containers gauge",
+        *[f'adminapi_containers{{state="{etat}"}} {n}' for etat, n in sorted(etats.items())],
+        "# HELP adminapi_remediations_total Redémarrages déclenchés par une alerte.",
+        "# TYPE adminapi_remediations_total counter",
+        f"adminapi_remediations_total {remediations}",
+    ]
+    return "\n".join(lignes) + "\n"
