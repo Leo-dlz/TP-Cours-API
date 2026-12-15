@@ -133,3 +133,29 @@ def supprimer(identifiant: str):
         log.error("VM %s non supprimée dans NetBox : %s", conteneur["name"], erreur)
         raise HTTPException(502, "Conteneur supprimé, mais NetBox est indisponible")
     return Response(status_code=204)
+
+
+class Alerte(BaseModel):
+    alert: Literal["container_down"]
+    container: str = Field(pattern=r"^[a-z][a-z0-9-]{1,30}$", examples=["web1"])
+
+
+@app.post("/webhooks/alerts", status_code=202, tags=["webhooks"],
+          summary="Reçoit une alerte et redémarre le conteneur visé",
+          dependencies=[Depends(exiger_secret_webhook)],
+          responses={401: {"description": "Secret de webhook absent ou faux"},
+                     **INTROUVABLE, **MAUVAISE_PASSERELLE})
+def recevoir_alerte(alerte: Alerte):
+    try:
+        conteneur = docker.lire(alerte.container)      # 404 si inconnu ou non géré
+    except docker.Inconnu:
+        raise HTTPException(404, "Conteneur introuvable")
+    if conteneur["state"] == "running":                # idempotence : rien à faire
+        return {"status": "déjà en marche", "container": conteneur["name"]}
+    try:
+        conteneur = docker.demarrer(conteneur["id"])
+    except docker.Conflit:
+        pass                                           # démarré entre-temps, on continue
+    synchroniser(conteneur["name"], "active")
+    log.info("Remédiation : %s redémarré", conteneur["name"])
+    return {"status": "redémarré", "container": conteneur["name"]}
